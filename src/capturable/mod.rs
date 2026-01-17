@@ -43,11 +43,19 @@ pub enum Geometry {
 }
 
 pub trait Capturable: Send + BoxCloneCapturable {
-    /// Name of the Capturable, for example the window title, if it is a window.
+    /// Name of Capturable, for example, window title, if it is a window.
     fn name(&self) -> String;
 
     /// Return Geometry of the Capturable.
     fn geometry(&self) -> Result<Geometry, Box<dyn Error>>;
+
+    /// Return virtual screen dimensions as (width, height) in pixels.
+    /// Default implementation returns None, indicating capturables that don't provide
+    /// virtual screen dimensions (e.g., X11, Windows, macOS).
+    #[cfg(target_os = "linux")]
+    fn virtual_screen_dimensions(&self) -> Option<(u32, u32)> {
+        None
+    }
 
     /// Callback that is called right before input is simulated.
     /// Useful to focus the window on input.

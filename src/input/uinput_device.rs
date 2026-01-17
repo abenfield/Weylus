@@ -1,6 +1,9 @@
 use std::cmp::Ordering;
 use std::ffi::CString;
+use std::fs::{self, File};
+use std::io::Write;
 use std::os::raw::{c_char, c_int};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::capturable::x11::X11Context;
@@ -13,7 +16,122 @@ use crate::protocol::{
 
 use crate::cerror::CError;
 
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
+
+fn calculate_libinput_calibration_matrix(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    virtual_width: u32,
+    virtual_height: u32,
+) -> (f64, f64, f64, f64, f64, f64) {
+    if virtual_width == 0 || virtual_height == 0 {
+        debug!(
+            "Invalid virtual screen dimensions: {}x{}, using identity matrix",
+            virtual_width, virtual_height
+        );
+        return (1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
+    }
+
+    let vw = virtual_width as f64;
+    let vh = virtual_height as f64;
+
+    let screen_x = x * vw;
+    let screen_y = y * vh;
+    let screen_w = width * vw;
+    let screen_h = height * vh;
+
+    let a = screen_w / 65535.0;
+    let c = screen_x;
+    let e = screen_h / 65535.0;
+    let f = screen_y;
+
+    debug!("Calibration: a={:.6} c={:.6} e={:.6} f={:.6}", a, c, e, f);
+    debug!(
+        "Screen area: x={:.1} y={:.1} w={:.1} h={:.1}",
+        screen_x, screen_y, screen_w, screen_h
+    );
+    debug!("Virtual: {}x{}", virtual_width, virtual_height);
+
+    (a, 0.0, c, 0.0, e, f)
+}
+
+fn write_udev_rule(
+    device_name: &str,
+    calibration_matrix: &str,
+    rule_path: &Path,
+) -> Result<(), std::io::Error> {
+    let rule_content = format!(
+        "ACTION==\"add|change\", SUBSYSTEM==\"input\", ATTRS{{name}}==\"{}\", ENV{{LIBINPUT_CALIBRATION_MATRIX}}=\"{}\"\n",
+        device_name, calibration_matrix
+    );
+
+    let mut file = File::create(rule_path)?;
+    file.write_all(rule_content.as_bytes())?;
+    file.sync_all()?;
+
+    info!(
+        "Wrote udev rule to {}: {}",
+        rule_path.display(),
+        rule_content.trim()
+    );
+    Ok(())
+}
+
+fn remove_udev_rule(rule_path: &Path) {
+    if rule_path.exists() {
+        if let Err(e) = fs::remove_file(rule_path) {
+            warn!("Failed to remove udev rule {}: {}", rule_path.display(), e);
+        } else {
+            info!("Removed udev rule: {}", rule_path.display());
+        }
+    }
+}
+
+fn setup_udev_for_wayland(
+    device_name: &str,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    virtual_width: u32,
+    virtual_height: u32,
+    udev_rules_dir: &Path,
+) -> Option<PathBuf> {
+    let (a, b, c, d, e, f) =
+        calculate_libinput_calibration_matrix(x, y, width, height, virtual_width, virtual_height);
+
+    let calibration_matrix = format!("{:.6} {:.6} {:.6} {:.6} {:.6} {:.6}", a, b, c, d, e, f);
+
+    let rule_filename = format!("99-weylus-{}.rules", device_name.replace(' ', "_"));
+    let rule_path = udev_rules_dir.join(rule_filename);
+
+    if let Err(e) = write_udev_rule(device_name, &calibration_matrix, &rule_path) {
+        warn!(
+            "Failed to write udev rule for device {}: {}",
+            device_name, e
+        );
+        return None;
+    }
+
+    info!("Triggering udev reload for new rules");
+    if let Err(e) = std::process::Command::new("udevadm")
+        .args(["control", "--reload-rules"])
+        .output()
+    {
+        warn!("Failed to reload udev rules: {}", e);
+    }
+
+    if let Err(e) = std::process::Command::new("udevadm")
+        .args(["trigger", "--subsystem-match=input", "--action=add"])
+        .output()
+    {
+        warn!("Failed to trigger udev: {}", e);
+    }
+
+    Some(rule_path)
+}
 
 extern "C" {
     fn init_uinput_keyboard(name: *const c_char, err: *mut CError) -> c_int;
@@ -46,6 +164,9 @@ pub struct UInputDevice {
     num_stylus_mapping_tries: usize,
     num_touch_mapping_tries: usize,
     x11ctx: Option<X11Context>,
+    udev_rule_path_touch: Option<PathBuf>,
+    udev_rule_path_stylus: Option<PathBuf>,
+    udev_rule_path_mouse: Option<PathBuf>,
 }
 
 impl UInputDevice {
@@ -93,6 +214,79 @@ impl UInputDevice {
             return Err(err);
         }
 
+        let geometry = capturable.geometry().unwrap();
+        let (x, y, width, height) = match geometry {
+            Geometry::Relative(x, y, width, height) => (x, y, width, height),
+        };
+
+        let virtual_dims = capturable.virtual_screen_dimensions().unwrap_or((1, 1));
+        let (virtual_width, virtual_height) = virtual_dims;
+
+        let (udev_rule_path_touch, udev_rule_path_stylus, udev_rule_path_mouse) =
+            if std::env::var("XDG_SESSION_TYPE")
+                .map(|t| t == "wayland")
+                .unwrap_or(false)
+            {
+                info!("Running on Wayland, setting up udev rules for input device mapping");
+                info!(
+                    "Geometry: x={:.4}, y={:.4}, width={:.4}, height={:.4}",
+                    x, y, width, height
+                );
+                info!("Virtual screen: {}x{}", virtual_width, virtual_height);
+
+                let udev_rules_dirs = vec![
+                    PathBuf::from("/run/udev/rules.d"),
+                    PathBuf::from("/etc/udev/rules.d"),
+                    PathBuf::from("/lib/udev/rules.d"),
+                ];
+
+                let udev_rules_dir = udev_rules_dirs
+                    .into_iter()
+                    .find(|dir| dir.exists())
+                    .unwrap_or_else(|| {
+                        warn!("No writable udev rules directory found");
+                        PathBuf::from("/run/udev/rules.d")
+                    });
+
+                let touch_rule = setup_udev_for_wayland(
+                    &name_touch,
+                    x,
+                    y,
+                    width,
+                    height,
+                    virtual_width,
+                    virtual_height,
+                    &udev_rules_dir,
+                );
+
+                let stylus_rule = setup_udev_for_wayland(
+                    &name_stylus,
+                    x,
+                    y,
+                    width,
+                    height,
+                    virtual_width,
+                    virtual_height,
+                    &udev_rules_dir,
+                );
+
+                let mouse_rule = setup_udev_for_wayland(
+                    &name_mouse,
+                    x,
+                    y,
+                    width,
+                    height,
+                    virtual_width,
+                    virtual_height,
+                    &udev_rules_dir,
+                );
+
+                (touch_rule, stylus_rule, mouse_rule)
+            } else {
+                info!("Not running on Wayland, skipping udev rule setup");
+                (None, None, None)
+            };
+
         Ok(Self {
             keyboard_fd,
             stylus_fd,
@@ -111,17 +305,30 @@ impl UInputDevice {
             num_stylus_mapping_tries: 0,
             num_touch_mapping_tries: 0,
             x11ctx: X11Context::new(),
+            udev_rule_path_touch,
+            udev_rule_path_stylus,
+            udev_rule_path_mouse,
         })
     }
 
     fn transform_x(&self, x: f64) -> i32 {
-        let x = (x * self.geometry.w + self.geometry.x) * ABS_MAX;
-        x as i32
+        // User input (0-1) is relative to capturable's visible content
+        // Transform to absolute coordinates in screen-relative space and scale to uinput device range
+        // Geometry is already in screen-relative coordinates (0.0-1.0 of virtual screen)
+        let abs_x = (x * self.geometry.w + self.geometry.x) * ABS_MAX;
+        debug!(
+            "transform_x: input={:.4}, geom=({:.4},{:.4},{:.4}), result={}",
+            x, self.geometry.x, self.geometry.w, self.geometry.h, abs_x
+        );
+        abs_x as i32
     }
 
     fn transform_y(&self, y: f64) -> i32 {
-        let y = (y * self.geometry.h + self.geometry.y) * ABS_MAX;
-        y as i32
+        // User input (0-1) is relative to capturable's visible content
+        // Transform to absolute coordinates in screen-relative space and scale to uinput device range
+        // Geometry is already in screen-relative coordinates (0.0-1.0 of virtual screen)
+        let abs_y = (y * self.geometry.h + self.geometry.y) * ABS_MAX;
+        abs_y as i32
     }
 
     fn transform_pressure(&self, p: f64) -> i32 {
@@ -167,6 +374,16 @@ impl Drop for UInputDevice {
             destroy_uinput_device(self.mouse_fd);
             destroy_uinput_device(self.touch_fd);
         };
+
+        if let Some(ref path) = self.udev_rule_path_touch {
+            remove_udev_rule(path);
+        }
+        if let Some(ref path) = self.udev_rule_path_stylus {
+            remove_udev_rule(path);
+        }
+        if let Some(ref path) = self.udev_rule_path_mouse {
+            remove_udev_rule(path);
+        }
     }
 }
 
@@ -287,6 +504,13 @@ impl InputDevice for UInputDevice {
         self.geometry.y = y;
         self.geometry.w = width;
         self.geometry.h = height;
+
+        let abs_x = self.transform_x(event.x);
+        let abs_y = self.transform_y(event.y);
+        let virtual_dims = self.capturable.virtual_screen_dimensions();
+        debug!("Input transform: rel=({:.4},{:.4}) -> abs=({},{}) geometry=({:.4},{:.4},{:.4},{:.4}) virtual={:?}",
+            event.x, event.y, abs_x, abs_y, self.geometry.x, self.geometry.y, self.geometry.w, self.geometry.h, virtual_dims);
+
         match event.pointer_type {
             PointerType::Touch => {
                 if self.num_touch_mapping_tries < MAX_SCREEN_MAPPING_TRIES {

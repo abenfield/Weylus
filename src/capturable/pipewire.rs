@@ -1,9 +1,223 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::os::unix::io::AsRawFd;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tracing::{debug, trace, warn};
+use tracing::{debug, info, trace, warn};
+
+/// Monitor info from Hyprland
+#[derive(Debug, Clone)]
+struct HyprlandMonitor {
+    name: String,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    scale: f64,
+}
+
+/// Window info from Hyprland
+#[derive(Debug, Clone)]
+struct HyprlandWindow {
+    class: String,
+    title: String,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    monitor_id: i64,
+}
+
+/// Query Hyprland for monitor layout
+fn get_hyprland_monitors() -> Option<Vec<HyprlandMonitor>> {
+    let output = Command::new("hyprctl")
+        .args(["monitors", "-j"])
+        .output()
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    let json_str = String::from_utf8(output.stdout).ok()?;
+    let monitors: serde_json::Value = serde_json::from_str(&json_str).ok()?;
+
+    let mut result = Vec::new();
+    for mon in monitors.as_array()? {
+        let name = mon.get("name")?.as_str()?.to_string();
+        let x = mon.get("x")?.as_i64()? as i32;
+        let y = mon.get("y")?.as_i64()? as i32;
+        let width = mon.get("width")?.as_u64()? as u32;
+        let height = mon.get("height")?.as_u64()? as u32;
+        let scale = mon.get("scale")?.as_f64()?;
+
+        result.push(HyprlandMonitor {
+            name,
+            x,
+            y,
+            width,
+            height,
+            scale,
+        });
+    }
+
+    debug!("Hyprland monitors: {:?}", result);
+    Some(result)
+}
+
+/// Query Hyprland for window list
+fn get_hyprland_windows() -> Option<Vec<HyprlandWindow>> {
+    let output = Command::new("hyprctl")
+        .args(["clients", "-j"])
+        .output()
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    let json_str = String::from_utf8(output.stdout).ok()?;
+    let windows: serde_json::Value = serde_json::from_str(&json_str).ok()?;
+
+    let mut result = Vec::new();
+    for win in windows.as_array()? {
+        let class = win.get("class")?.as_str()?.to_string();
+        let title = win.get("title")?.as_str()?.to_string();
+        let at = win.get("at")?.as_array()?;
+        let size = win.get("size")?.as_array()?;
+
+        let x = at.get(0)?.as_i64()? as i32;
+        let y = at.get(1)?.as_i64()? as i32;
+        let width = size.get(0)?.as_u64()? as u32;
+        let height = size.get(1)?.as_u64()? as u32;
+        let monitor_id = win.get("monitor").and_then(|m| m.as_i64()).unwrap_or(0);
+
+        result.push(HyprlandWindow {
+            class,
+            title,
+            x,
+            y,
+            width,
+            height,
+            monitor_id,
+        });
+    }
+
+    Some(result)
+}
+
+/// Calculate virtual screen dimensions from monitors
+fn get_virtual_screen_size() -> Option<(u32, u32)> {
+    let monitors = get_hyprland_monitors()?;
+
+    let mut max_x = 0i32;
+    let mut max_y = 0i32;
+    for mon in &monitors {
+        let logical_w = (mon.width as f64 / mon.scale) as i32;
+        let logical_h = (mon.height as f64 / mon.scale) as i32;
+        max_x = max_x.max(mon.x + logical_w);
+        max_y = max_y.max(mon.y + logical_h);
+    }
+
+    Some((max_x as u32, max_y as u32))
+}
+
+/// Find matching window by size and return geometry info
+fn find_window_geometry(
+    capture_width: u32,
+    capture_height: u32,
+) -> Option<(i32, i32, u32, u32, u32, u32)> {
+    let windows = get_hyprland_windows()?;
+    let monitors = get_hyprland_monitors()?;
+    let (virtual_w, virtual_h) = get_virtual_screen_size()?;
+
+    // Find window that matches the captured size
+    // PipeWire captures in physical pixels, Hyprland reports logical pixels
+    // So we need to scale the window size by the monitor's scale factor
+    let matching = windows.iter().find(|w| {
+        // Get the monitor's scale factor for this window
+        let scale = monitors
+            .iter()
+            .find(|m| {
+                // Match by monitor ID (index in monitors list)
+                monitors.iter().position(|mon| std::ptr::eq(mon, *m)) == Some(w.monitor_id as usize)
+            })
+            .map(|m| m.scale)
+            .unwrap_or(1.0);
+
+        // Scale window logical size to physical pixels
+        let physical_w = (w.width as f64 * scale).round() as u32;
+        let physical_h = (w.height as f64 * scale).round() as u32;
+
+        // Allow some tolerance for rounding
+        let w_diff = (physical_w as i32 - capture_width as i32).abs();
+        let h_diff = (physical_h as i32 - capture_height as i32).abs();
+
+        w_diff <= 2 && h_diff <= 2
+    })?;
+
+    debug!(
+        "Matched window '{}' ({}): pos=({},{}) size={}x{}, virtual screen={}x{}",
+        matching.title,
+        matching.class,
+        matching.x,
+        matching.y,
+        matching.width,
+        matching.height,
+        virtual_w,
+        virtual_h
+    );
+
+    Some((
+        matching.x,
+        matching.y,
+        matching.width,
+        matching.height,
+        virtual_w,
+        virtual_h,
+    ))
+}
+
+/// Find matching monitor by resolution and calculate total virtual screen size
+fn find_monitor_geometry(
+    capture_width: u32,
+    capture_height: u32,
+) -> Option<(i32, i32, u32, u32, u32, u32)> {
+    let monitors = get_hyprland_monitors()?;
+
+    // Find monitor that matches the captured resolution (physical pixels)
+    let matching = monitors
+        .iter()
+        .find(|m| m.width == capture_width && m.height == capture_height)?;
+
+    // Calculate total virtual screen dimensions (in logical pixels for input)
+    let mut max_x = 0i32;
+    let mut max_y = 0i32;
+    for mon in &monitors {
+        let logical_w = (mon.width as f64 / mon.scale) as i32;
+        let logical_h = (mon.height as f64 / mon.scale) as i32;
+        max_x = max_x.max(mon.x + logical_w);
+        max_y = max_y.max(mon.y + logical_h);
+    }
+
+    let logical_w = (matching.width as f64 / matching.scale) as u32;
+    let logical_h = (matching.height as f64 / matching.scale) as u32;
+
+    debug!(
+        "Matched monitor '{}': pos=({},{}) logical={}x{}, virtual screen={}x{}",
+        matching.name, matching.x, matching.y, logical_w, logical_h, max_x, max_y
+    );
+
+    Some((
+        matching.x,
+        matching.y,
+        logical_w,
+        logical_h,
+        max_x as u32,
+        max_y as u32,
+    ))
+}
 
 use dbus::{
     arg::{OwnedFd, PropMap, RefArg, Variant},
@@ -28,6 +242,10 @@ use crate::capturable::remote_desktop_dbus::{
 struct PwStreamInfo {
     path: u64,
     source_type: u64,
+    width: u32,
+    height: u32,
+    position_x: u32,
+    position_y: u32,
 }
 
 #[derive(Debug)]
@@ -61,6 +279,10 @@ pub struct PipeWireCapturable {
     fd: OwnedFd,
     path: u64,
     source_type: u64,
+    width: u32,
+    height: u32,
+    position_x: u32,
+    position_y: u32,
 }
 
 impl PipeWireCapturable {
@@ -70,6 +292,10 @@ impl PipeWireCapturable {
             fd,
             path: stream.path,
             source_type: stream.source_type,
+            width: stream.width,
+            height: stream.height,
+            position_x: stream.position_x,
+            position_y: stream.position_y,
         }
     }
 }
@@ -98,7 +324,121 @@ impl Capturable for PipeWireCapturable {
     }
 
     fn geometry(&self) -> Result<Geometry, Box<dyn Error>> {
-        Ok(Geometry::Relative(0.0, 0.0, 1.0, 1.0))
+        // For PipeWire on Wayland, calculate proper screen-relative coordinates
+        // Try to use Hyprland monitor info for accurate positioning
+
+        if let Some((mon_x, mon_y, logical_w, logical_h, virtual_w, virtual_h)) =
+            find_monitor_geometry(self.width, self.height)
+        {
+            // Use Hyprland monitor info for accurate geometry
+            let x = mon_x as f64 / virtual_w as f64;
+            let y = mon_y as f64 / virtual_h as f64;
+            let width = logical_w as f64 / virtual_w as f64;
+            let height = logical_h as f64 / virtual_h as f64;
+
+            info!("PipeWireCapturable geometry (Hyprland monitor): at ({},{}) logical {}x{}, virtual {}x{}, rel=({:.4},{:.4},{:.4},{:.4})",
+                mon_x, mon_y, logical_w, logical_h, virtual_w, virtual_h, x, y, width, height);
+
+            return Ok(Geometry::Relative(x, y, width, height));
+        }
+
+        // Try to match a window by size
+        if let Some((win_x, win_y, win_w, win_h, virtual_w, virtual_h)) =
+            find_window_geometry(self.width, self.height)
+        {
+            // Use Hyprland window info for accurate geometry
+            let x = win_x as f64 / virtual_w as f64;
+            let y = win_y as f64 / virtual_h as f64;
+            let width = win_w as f64 / virtual_w as f64;
+            let height = win_h as f64 / virtual_h as f64;
+
+            info!("PipeWireCapturable geometry (Hyprland window): at ({},{}) size {}x{}, virtual {}x{}, rel=({:.4},{:.4},{:.4},{:.4})",
+                win_x, win_y, win_w, win_h, virtual_w, virtual_h, x, y, width, height);
+
+            return Ok(Geometry::Relative(x, y, width, height));
+        }
+
+        // Fallback: use PipeWire position info and heuristics
+        // Common virtual screen sizes for multi-monitor setups
+        let common_virtual_widths = [1920, 2560, 3440, 3840, 5120, 7680];
+        let common_virtual_heights = [1080, 1440, 2160];
+
+        // Estimate virtual screen dimensions based on capturable position and size
+        // If position is (0,0), it's likely fullscreen or first monitor
+        let estimated_virtual_width = if self.position_x == 0 && self.position_y == 0 {
+            // Could be fullscreen or first monitor - use capturable size
+            self.width
+        } else {
+            // Try to find a common virtual width that makes sense
+            *common_virtual_widths
+                .iter()
+                .find(|&&w| {
+                    w >= self.width && (self.position_x as f64 + self.width as f64) <= w as f64
+                })
+                .unwrap_or(&self.width)
+        };
+
+        let estimated_virtual_height = if self.position_x == 0 && self.position_y == 0 {
+            self.height
+        } else {
+            *common_virtual_heights
+                .iter()
+                .find(|&&h| {
+                    h >= self.height && (self.position_y as f64 + self.height as f64) <= h as f64
+                })
+                .unwrap_or(&self.height)
+        };
+
+        // Calculate relative coordinates (0.0-1.0) based on estimated virtual screen
+        let x = self.position_x as f64 / estimated_virtual_width as f64;
+        let y = self.position_y as f64 / estimated_virtual_height as f64;
+        let width = self.width as f64 / estimated_virtual_width as f64;
+        let height = self.height as f64 / estimated_virtual_height as f64;
+
+        info!("PipeWireCapturable geometry: captured pos=({},{}) size={}x{}, estimated virtual={}x{}, rel=({:.4},{:.4},{:.4},{:.4})",
+            self.position_x, self.position_y, self.width, self.height,
+            estimated_virtual_width, estimated_virtual_height, x, y, width, height);
+
+        Ok(Geometry::Relative(x, y, width, height))
+    }
+
+    fn virtual_screen_dimensions(&self) -> Option<(u32, u32)> {
+        // Return virtual screen dimensions for coordinate transformation
+        // This is used by UInputDevice to properly scale coordinates
+
+        // Try to use Hyprland monitor info for accurate dimensions
+        if let Some((_, _, _, _, virtual_w, virtual_h)) =
+            find_monitor_geometry(self.width, self.height)
+        {
+            return Some((virtual_w, virtual_h));
+        }
+
+        // Fallback: use heuristics
+        // Common virtual screen sizes for multi-monitor setups
+        let common_virtual_widths = [1920, 2560, 3440, 3840, 5120, 7680];
+        let common_virtual_heights = [1080, 1440, 2160];
+
+        let estimated_virtual_width = if self.position_x == 0 && self.position_y == 0 {
+            // Fullscreen or first monitor - use capturable size
+            self.width
+        } else {
+            // Find a common virtual width that accommodates this capturable
+            *common_virtual_widths
+                .iter()
+                .find(|&&w| w >= self.width && (self.position_x + self.width) <= w)
+                .unwrap_or(&(self.width + self.position_x).max(self.width * 2))
+        };
+
+        let estimated_virtual_height = if self.position_x == 0 && self.position_y == 0 {
+            self.height
+        } else {
+            *common_virtual_heights
+                .iter()
+                .find(|&&h| h >= self.height && (self.position_y + self.height) <= h)
+                .unwrap_or(&(self.height + self.position_y).max(self.height * 2))
+        };
+
+        Some((estimated_virtual_width, estimated_virtual_height))
     }
 
     fn before_input(&mut self) -> Result<(), Box<dyn Error>> {
@@ -288,7 +628,10 @@ where
                 0 => {}
                 1 => {
                     context.lock().unwrap().failure = true;
-                    warn!("DBus response: User cancelled interaction.");
+                    warn!(
+                        "DBus response: User cancelled interaction. \
+                        Make sure to approve screen capture permission dialog."
+                    );
                     return true;
                 }
                 c => {
@@ -325,11 +668,30 @@ fn streams_from_response(response: &OrgFreedesktopPortalRequestResponse) -> Vec<
                 .filter_map(|stream| {
                     let mut itr = stream.as_iter()?;
                     let path = itr.next()?.as_u64()?;
+                    let dict_entry = itr.next()?;
+                    debug!(
+                        "Stream {}: dict_entry type: {:?}",
+                        path,
+                        dict_entry.as_i64()
+                    );
+                    debug!(
+                        "Stream {}: dict_entry has iter: {}",
+                        path,
+                        dict_entry.as_iter().is_some()
+                    );
+
                     let (keys, values): (Vec<(usize, &dyn RefArg)>, Vec<(usize, &dyn RefArg)>) =
-                        itr.next()?
+                        dict_entry
                             .as_iter()?
                             .enumerate()
                             .partition(|(i, _)| i % 2 == 0);
+
+                    debug!(
+                        "Stream {}: keys count: {}, values count: {}",
+                        path,
+                        keys.len(),
+                        values.len()
+                    );
                     let attributes = keys
                         .iter()
                         .filter_map(|(_, key)| Some(key.as_str()?.to_owned()))
@@ -340,12 +702,108 @@ fn streams_from_response(response: &OrgFreedesktopPortalRequestResponse) -> Vec<
                                 .collect::<Vec<&dyn RefArg>>(),
                         )
                         .collect::<HashMap<String, &dyn RefArg>>();
-                    Some(PwStreamInfo {
+
+                    debug!(
+                        "Stream {}: attributes keys: {:?}",
+                        path,
+                        attributes.keys().collect::<Vec<_>>()
+                    );
+                    let size_value = attributes.get("size");
+                    debug!("Stream {}: size value: {:?}", path, size_value);
+                    debug!(
+                        "Stream {}: size value as_i64: {:?}",
+                        path,
+                        size_value.and_then(|v| v.as_i64())
+                    );
+                    debug!(
+                        "Stream {}: size value has iter: {}",
+                        path,
+                        size_value.map_or(false, |v| v.as_iter().is_some())
+                    );
+
+                    let size = size_value
+                        .and_then(|v| {
+                            v.as_iter().and_then(|mut iter| {
+                                let first = iter.next()?;
+                                // The array is nested - first element IS the array [5120, 1440]
+                                // So we need to iterate over it to get individual integers
+                                let mut array_iter = first.as_iter()?;
+
+                                let width_elem = array_iter.next()?;
+                                let width = width_elem
+                                    .as_i64()
+                                    .map(|i| i as u64)
+                                    .or_else(|| width_elem.as_u64())
+                                    .ok_or("cannot extract width")
+                                    .ok()? as u32;
+
+                                let height_elem = array_iter.next()?;
+                                let height = height_elem
+                                    .as_i64()
+                                    .map(|i| i as u64)
+                                    .or_else(|| height_elem.as_u64())
+                                    .ok_or("cannot extract height")
+                                    .ok()? as u32;
+
+                                Some((width, height))
+                            })
+                        })
+                        .unwrap_or_else(|| (1, 1));
+
+                    let position_value = attributes.get("position");
+                    debug!("Stream {}: position value: {:?}", path, position_value);
+
+                    // Log source_type for debugging multi-monitor issues
+                    let source_type_val = attributes.get("source_type");
+                    debug!(
+                        "Stream {}: source_type value: {:?} (1=MONITOR, 2=WINDOW, 4=VIRTUAL)",
+                        path,
+                        source_type_val.and_then(|v| v.as_u64())
+                    );
+
+                    let (position_x, position_y) = position_value
+                        .and_then(|v| {
+                            v.as_iter().and_then(|mut iter| {
+                                let first = iter.next()?;
+                                // The array is nested - first element IS the array [0, 0]
+                                let mut array_iter = first.as_iter()?;
+
+                                let x_elem = array_iter.next()?;
+                                let x = x_elem
+                                    .as_i64()
+                                    .map(|i| i as u64)
+                                    .or_else(|| x_elem.as_u64())
+                                    .ok_or("cannot extract x")
+                                    .ok()? as u32;
+
+                                let y_elem = array_iter.next()?;
+                                let y = y_elem
+                                    .as_i64()
+                                    .map(|i| i as u64)
+                                    .or_else(|| y_elem.as_u64())
+                                    .ok_or("cannot extract y")
+                                    .ok()? as u32;
+
+                                Some((x, y))
+                            })
+                        })
+                        .unwrap_or_else(|| (0, 0));
+
+                    let stream_info = PwStreamInfo {
                         path,
                         source_type: attributes
                             .get("source_type")
                             .map_or(Some(0), |v| v.as_u64())?,
-                    })
+                        width: size.0,
+                        height: size.1,
+                        position_x,
+                        position_y,
+                    };
+                    debug!(
+                        "Stream {}: FINAL parsed info: pos=({},{}) size={}x{} source_type={}",
+                        path, position_x, position_y, size.0, size.1, stream_info.source_type
+                    );
+                    Some(stream_info)
                 })
                 .collect::<Vec<PwStreamInfo>>(),
         )
